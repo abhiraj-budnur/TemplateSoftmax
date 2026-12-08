@@ -1,30 +1,33 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
-
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <limits>
 
 constexpr int N = 16384;
 constexpr int THREADS = 512;
 constexpr int WARPS = THREADS / 32;
 constexpr unsigned int FULL_MASK = 0xffffffffu;
 
-#define CUDA_CHECK(call)                                                                                               \
-   do                                                                                                                  \
-   {                                                                                                                   \
-      cudaError_t err = (call);                                                                                        \
-      if (err != cudaSuccess)                                                                                          \
-      {                                                                                                                \
-         std::cerr << "CUDA ERROR: " << cudaGetErrorString(err) << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
-         std::exit(EXIT_FAILURE);                                                                                      \
-      }                                                                                                                \
+#define CUDA_CHECK(call)                                                  \
+   do                                                                     \
+   {                                                                      \
+      cudaError_t err = (call);                                           \
+      if (err != cudaSuccess)                                             \
+      {                                                                   \
+         std::cerr << "CUDA ERROR: " << cudaGetErrorString(err)           \
+                   << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
+         std::exit(EXIT_FAILURE);                                         \
+      }                                                                   \
    } while (0)
 
 __device__ __forceinline__ float warp_reduce_max(float v)
@@ -55,41 +58,30 @@ __device__ __forceinline__ float block_reduce(float v, float *scratch)
    const int warp = threadIdx.x >> 5;
 
    if constexpr (IS_MAX)
-   {
       v = warp_reduce_max(v);
-   }
    else
-   {
       v = warp_reduce_sum(v);
-   }
 
-   // One partial result per warp
    if (lane == 0)
-   {
       scratch[warp] = v;
-   }
+
    __syncthreads();
 
-   // First warp reduces the WARPS partial results.
    if (warp == 0)
    {
       v = (lane < WARPS) ? scratch[lane] : (IS_MAX ? -CUDART_INF_F : 0.0f);
 
       if constexpr (IS_MAX)
-      {
          v = warp_reduce_max(v);
-      }
       else
-      {
          v = warp_reduce_sum(v);
-      }
+
       if (lane == 0)
-      {
          scratch[0] = v;
-      }
    }
 
    __syncthreads();
+
    return scratch[0];
 }
 
@@ -104,33 +96,27 @@ __global__ void softmax_kernel(
    const int row = blockIdx.x;
    const int tid = threadIdx.x;
 
-   if (row >= rows)
-   {
-      return;
-   }
-
    const float *x = input + static_cast<size_t>(row) * N;
    float *y = output + static_cast<size_t>(row) * N;
 
    __shared__ float scratch[BLOCK_THREADS / 32];
 
-   // Cache values in registers
    float values[ITEMS];
    float local_max = -CUDART_INF_F;
 
-   #pragma unroll
+#pragma unroll
    for (int i = 0; i < ITEMS; ++i)
    {
       float value = x[tid + i * BLOCK_THREADS];
       values[i] = value;
       local_max = fmaxf(local_max, value);
    }
+
    const float row_max = block_reduce<true>(local_max, scratch);
 
-   // Exponentiate and compute local sum
    float local_sum = 0.0f;
 
-   #pragma unroll
+#pragma unroll
    for (int i = 0; i < ITEMS; ++i)
    {
       values[i] = __expf(values[i] - row_max);
@@ -141,12 +127,9 @@ __global__ void softmax_kernel(
 
    const float inv_sum = 1.0f / denominator;
 
-   // Store normalized values
-   #pragma unroll
+#pragma unroll
    for (int i = 0; i < ITEMS; ++i)
-   {
       y[tid + i * BLOCK_THREADS] = values[i] * inv_sum;
-   }
 }
 
 void launch_softmax(
@@ -155,37 +138,115 @@ void launch_softmax(
     int rows,
     cudaStream_t stream = nullptr)
 {
-   softmax_kernel<THREADS><<<rows, THREADS, 0, stream>>>(input, output, rows);
+   softmax_kernel<THREADS><<<rows, THREADS, 0, stream>>>(
+       input, output, rows);
 
    CUDA_CHECK(cudaGetLastError());
 }
 
 void cpu_softmax(
-   const std::vector<float>& input,
-   std::vector<float>& output,
-   int rows
-){
-   for(int r = 0; r< rows; ++r){
-      const size_t base = static_cast<size_t>(r)*N;
-      float max_value = -INFINITY;
+    const std::vector<float> &input,
+    std::vector<float> &output,
+    int rows)
+{
+   // Automatically detect available logical processors.
+   unsigned int num_threads =
+       std::thread::hardware_concurrency();
 
-      for(int j = 0; j< N; ++j){
-         max_value = std::max(
-            max_value,input[base+j]
-         );
+   // Fallback if detection fails.
+   if (num_threads == 0)
+   {
+      num_threads = 1;
+   }
+
+   // Never create more threads than rows.
+   num_threads = std::min(
+       num_threads,
+       static_cast<unsigned int>(rows));
+
+   std::cout << "CPU Threads: "
+             << num_threads << '\n';
+
+   std::vector<std::thread> workers;
+   workers.reserve(num_threads);
+
+   auto worker = [&](int start_row, int end_row)
+   {
+      for (int r = start_row; r < end_row; ++r)
+      {
+         const size_t base =
+             static_cast<size_t>(r) * N;
+
+         // Find maximum value for numerical stability.
+         float max_value =
+             -std::numeric_limits<float>::infinity();
+
+         for (int j = 0; j < N; ++j)
+         {
+            max_value = std::max(
+                max_value,
+                input[base + j]);
+         }
+
+         // Calculate exponential sum using double precision.
+         double sum = 0.0;
+
+         for (int j = 0; j < N; ++j)
+         {
+            const double e = std::exp(
+                static_cast<double>(
+                    input[base + j] - max_value));
+
+            output[base + j] =
+                static_cast<float>(e);
+
+            sum += e;
+         }
+
+         // Normalize.
+         const double inv_sum = 1.0 / sum;
+
+         for (int j = 0; j < N; ++j)
+         {
+            output[base + j] =
+                static_cast<float>(
+                    static_cast<double>(
+                        output[base + j]) *
+                    inv_sum);
+         }
       }
-      double sum = 0.0;
-      for(int j = 0; j < N; ++j){
-         float e = std::exp(
-            input[base+j] - max_value
-         );
-         output[base+j] = e;
-         sum+=e;
-      }
-      const float inv_sum = static_cast<float>(1.0/sum);
-      for(int j = 0; j <N;++j){
-         output[base+j] *=inv_sum;
-      }
+   };
+
+   // Distribute rows evenly among workers.
+   const int base_rows =
+       rows / static_cast<int>(num_threads);
+
+   const int remainder =
+       rows % static_cast<int>(num_threads);
+
+   int start_row = 0;
+
+   for (unsigned int t = 0; t < num_threads; ++t)
+   {
+      const int thread_rows =
+          base_rows +
+          (t < static_cast<unsigned int>(remainder) ? 1 : 0);
+
+      const int end_row =
+          start_row + thread_rows;
+
+      workers.emplace_back(
+          worker,
+          start_row,
+          end_row);
+
+      start_row = end_row;
+   }
+
+   // Synchronize all workers.
+   for (auto &thread : workers)
+   {
+      thread.join();
    }
 }
 
@@ -194,18 +255,16 @@ void generate_random_input(
     unsigned int seed)
 {
    std::mt19937 generator(seed);
-
-   // Standard normal distribution: mean 0, stddev 1.
    std::normal_distribution<float> distribution(0.0f, 1.0f);
+
    for (float &value : input)
-   {
       value = distribution(generator);
-   }
 }
 
 struct Errorstats
 {
    float max_abs_error = 0.0f;
+   float max_rel_error = 0.0f;
    float max_row_sum_error = 0.0f;
    bool finite = true;
    bool nonnegative = true;
@@ -213,7 +272,7 @@ struct Errorstats
 
 Errorstats validate_output(
     const std::vector<float> &actual,
-    const std::vector<float> &refernce,
+    const std::vector<float> &reference,
     int rows)
 {
    Errorstats stats;
@@ -226,25 +285,33 @@ Errorstats validate_output(
       for (int j = 0; j < N; ++j)
       {
          const float a = actual[base + j];
-         const float b = refernce[base + j];
+         const float b = reference[base + j];
 
          if (!std::isfinite(a))
-         {
             stats.finite = false;
-         }
+
          if (a < 0.0f)
-         {
             stats.nonnegative = false;
-         }
+
+         float abs_error = std::fabs(a - b);
+
+         float rel_error = abs_error /
+                           std::max(std::fabs(b), 1e-8f);
+
          stats.max_abs_error = std::max(
-             stats.max_abs_error,
-             std::fabs(a - b));
+             stats.max_abs_error, abs_error);
+
+         stats.max_rel_error = std::max(
+             stats.max_rel_error, rel_error);
+
          row_sum += a;
       }
+
       stats.max_row_sum_error = std::max(
           stats.max_row_sum_error,
           static_cast<float>(std::fabs(row_sum - 1.0)));
    }
+
    return stats;
 }
 
@@ -256,22 +323,19 @@ float benchmark_gpu_ms(
     int iterations = 100)
 {
    for (int i = 0; i < warmup; ++i)
-   {
       launch_softmax(d_input, d_output, rows);
-   }
 
    CUDA_CHECK(cudaDeviceSynchronize());
 
    cudaEvent_t start, stop;
+
    CUDA_CHECK(cudaEventCreate(&start));
    CUDA_CHECK(cudaEventCreate(&stop));
 
    CUDA_CHECK(cudaEventRecord(start));
 
    for (int i = 0; i < iterations; ++i)
-   {
       launch_softmax(d_input, d_output, rows);
-   }
 
    CUDA_CHECK(cudaEventRecord(stop));
    CUDA_CHECK(cudaEventSynchronize(stop));
@@ -286,9 +350,7 @@ float benchmark_gpu_ms(
    return elapsed_ms / iterations;
 }
 
-int main(
-    int argc,
-    char **argv)
+int main(int argc, char **argv)
 {
    try
    {
@@ -296,53 +358,34 @@ int main(
       unsigned int seed = 12345;
 
       if (argc >= 2)
-      {
          rows = std::stoi(argv[1]);
-      }
 
       if (argc >= 3)
-      {
          seed = static_cast<unsigned int>(std::stoul(argv[2]));
-      }
+
       if (rows <= 0)
-      {
-         throw std::invalid_argument(
-             "rows must be positive");
-      }
+         throw std::invalid_argument("rows must be positive");
 
       int device = 0;
+
       CUDA_CHECK(cudaSetDevice(device));
 
       cudaDeviceProp prop{};
-      CUDA_CHECK(cudaGetDeviceProperties(
-          &prop, device));
+
+      CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
       if (THREADS > prop.maxThreadsPerBlock)
-      {
-         throw std::runtime_error(
-             "THREADS exceeds device block limit");
-      }
-
-      std::cout << "-----------------" << std::endl;
-      std::cout << "CUDA Softmax" << std::endl;
-      std::cout << "-----------------" << std::endl;
-      std::cout << "GPU: " << prop.name << "\n";
-      std::cout << "Rows: " << rows << "\n";
-      std::cout << "Row lenght: " << N << "\n";
-      std::cout << "Data Type: FP32\n";
-      std::cout << "Threads/Block: " << THREADS << "\n";
-      std::cout << "Seed: " << seed << "\n\n";
+         throw std::runtime_error("THREADS exceeds device block limit");
 
       const size_t count = static_cast<size_t>(rows) * N;
       const size_t bytes = count * sizeof(float);
 
       std::vector<float> h_input(count);
       std::vector<float> h_output(count);
-      std::vector<float> h_refernce(count);
+      std::vector<float> h_reference(count);
 
       generate_random_input(h_input, seed);
 
-      // Allocate GPU Buffers
       float *d_input = nullptr;
       float *d_output = nullptr;
 
@@ -350,51 +393,105 @@ int main(
       CUDA_CHECK(cudaMalloc(&d_output, bytes));
 
       CUDA_CHECK(cudaMemcpy(
-          d_input,
-          h_input.data(),
-          bytes,
-          cudaMemcpyHostToDevice));
+          d_input, h_input.data(), bytes, cudaMemcpyHostToDevice));
+
+      auto cpu_start = std::chrono::steady_clock::now();
+
+      cpu_softmax(h_input, h_reference, rows);
+
+      auto cpu_end = std::chrono::steady_clock::now();
+
+      double cpu_ms =
+          std::chrono::duration<double, std::milli>(
+              cpu_end - cpu_start)
+              .count();
+
       launch_softmax(d_input, d_output, rows);
+
       CUDA_CHECK(cudaDeviceSynchronize());
 
       CUDA_CHECK(cudaMemcpy(
-          h_output.data(),
-          d_output,
-          bytes,
-          cudaMemcpyDeviceToHost));
-
-      
-      cpu_softmax(h_input,h_refernce,rows);
+          h_output.data(), d_output, bytes, cudaMemcpyDeviceToHost));
 
       const Errorstats stats = validate_output(
-          h_output, h_refernce, rows);
+          h_output, h_reference, rows);
 
       constexpr float ATOL = 1e-6f;
       constexpr float RTOL = 1e-5f;
+      constexpr float ROW_TOL = 1e-5f;
 
-      const float error_limit = ATOL + RTOL;
+      bool correct = stats.finite && stats.nonnegative &&
+                     stats.max_row_sum_error <= ROW_TOL;
 
-      const bool correct = stats.finite && stats.nonnegative && stats.max_abs_error <= error_limit && stats.max_row_sum_error <= 1e-5;
+      for (size_t i = 0; i < count && correct; ++i)
+      {
+         float error = std::fabs(h_output[i] - h_reference[i]);
+         float limit = ATOL + RTOL * std::fabs(h_reference[i]);
 
-      std::cout << std::scientific << std::setprecision(6);
+         if (error > limit)
+            correct = false;
+      }
 
-      std::cout << "Correctness\n";
-      std::cout << "All finite   " << (stats.finite ? "YES" : "NO") << "\n";
-      std::cout << "Non-Negative   " << (stats.nonnegative ? "YES" : "NO") << "\n";
-      std::cout << "Max Abs Error   " << (stats.max_abs_error ? "YES" : "NO") << "\n";
-      std::cout << "Max Row Sum Error   " << (stats.max_row_sum_error ? "YES" : "NO") << "\n";
-      std::cout << "Result   " << (correct ? "PASS" : "FAIL") << "\n";
-
-      const float latency_ms = benchmark_gpu_ms(d_input, d_output, rows);
+      const float latency_ms = benchmark_gpu_ms(
+          d_input, d_output, rows);
 
       const double traffic_bytes = 2.0 * static_cast<double>(bytes);
 
-      const double bandwidth_gbs = traffic_bytes / (latency_ms * 1.0e6);
+      const double bandwidth_gbs =
+          traffic_bytes / (latency_ms * 1.0e6);
 
-      std::cout << "Performance\n";
-      std::cout << "Kernel Latency: " << latency_ms << " ms\n";
-      std::cout << "Effective BW: " << bandwidth_gbs << " GB/s\n";
-      std::cout << "Elements/second: " << (static_cast<double>(count) / (latency_ms * 1.0e-3)) << "\n";
+      const double elements_per_second =
+          static_cast<double>(count) / (latency_ms * 1.0e-3);
+
+      std::cout << std::scientific << std::setprecision(6);
+
+      std::cout << "\n------------------------\n";
+      std::cout << "CUDA Softmax\n";
+      std::cout << "------------------------\n";
+
+      std::cout << "GPU: " << prop.name << "\n";
+      std::cout << "Rows: " << rows << "\n";
+      std::cout << "Row Length: " << N << "\n";
+      std::cout << "Data Type: FP32\n";
+      std::cout << "Threads / Block: " << THREADS << "\n";
+      std::cout << "Seed: " << seed << "\n";
+
+      std::cout << "\nCorrectness\n";
+
+      std::cout << "All finite: "
+                << (stats.finite ? "YES" : "NO") << "\n";
+
+      std::cout << "Non-negative: "
+                << (stats.nonnegative ? "YES" : "NO") << "\n";
+
+      std::cout << "Max abs error: "
+                << stats.max_abs_error << "\n";
+
+      std::cout << "Max rel error: "
+                << stats.max_rel_error << "\n";
+
+      std::cout << "Max row sum error: "
+                << stats.max_row_sum_error << "\n";
+
+      std::cout << "Result: "
+                << (correct ? "PASS" : "FAIL") << "\n";
+
+      std::cout << "\nPerformance\n";
+
+      std::cout << "CPU Reference: "
+                << cpu_ms << " ms\n";
+
+      std::cout << "Kernel Latency: "
+                << latency_ms << " ms\n";
+
+      std::cout << "Logical BW: "
+                << bandwidth_gbs << " GB/s\n";
+
+      std::cout << "Elements/sec: "
+                << elements_per_second << "\n";
+
+      std::cout << "Warmup Iterations: 20\n";
+      std::cout << "Benchmark Iterations: 100\n";
 
       CUDA_CHECK(cudaFree(d_input));
       CUDA_CHECK(cudaFree(d_output));
